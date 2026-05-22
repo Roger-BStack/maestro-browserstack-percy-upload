@@ -1,0 +1,17 @@
+# Downloaded screenshot ZIPs and extracted directories
+screens-*.zip
+screens-*/
+
+# Node.js
+node_modules/
+npm-debug.log*
+
+# Environment / secrets
+.env
+.env.*
+
+# macOS
+.DS_Store
+
+# Logs
+*.log

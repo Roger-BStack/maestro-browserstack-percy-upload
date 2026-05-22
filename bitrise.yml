@@ -1,0 +1,231 @@
+format_version: "13"
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+
+app:
+  envs:
+    - APK_PATH: ./WikipediaSample.apk
+    - TEST_ZIP_PATH: ./SAMPLE_ANDROID_TEST.zip
+    - BROWSERSTACK_PROJECT: BrowserStack Maestro Samples
+    - BROWSERSTACK_BUILD: BrowserStack Maestro Sample Android Build
+    - BROWSERSTACK_DEVICE: Google Pixel 6-12.0
+    - MAESTRO_VERSION: latest
+    - POLL_INTERVAL: "30"
+    - TIMEOUT_SECS: "1800"
+
+workflows:
+  maestro-browserstack:
+    title: Maestro API Test - BrowserStack
+    description: Uploads APK + test suite, triggers Maestro build, polls for completion, downloads screenshots, uploads to Percy.
+
+    steps:
+      # ── 1. Upload APK ──────────────────────────────────────────────────────
+      - script@1:
+          title: Upload App (APK) to BrowserStack
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                upload_app=$(curl --no-progress-meter \
+                  -u "$BROWSERSTACK_USERNAME:$BROWSERSTACK_ACCESS_KEY" \
+                  -X POST "https://api-cloud.browserstack.com/app-automate/maestro/v2/app" \
+                  -F "file=@$APK_PATH")
+
+                app_url=$(echo "$upload_app" | jq -r '.app_url')
+                echo "app_url: $app_url"
+                envman add --key APP_URL --value "$app_url"
+
+      # ── 2. Upload Test Suite ───────────────────────────────────────────────
+      - script@1:
+          title: Upload Test Suite (ZIP) to BrowserStack
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                upload_test=$(curl --no-progress-meter \
+                  -u "$BROWSERSTACK_USERNAME:$BROWSERSTACK_ACCESS_KEY" \
+                  -X POST "https://api-cloud.browserstack.com/app-automate/maestro/v2/test-suite" \
+                  -F "file=@$TEST_ZIP_PATH")
+
+                echo "$upload_test"
+                test_url=$(echo "$upload_test" | jq -r '.test_suite_url')
+                echo "test_url: $test_url"
+                envman add --key TEST_URL --value "$test_url"
+
+      # ── 3. Trigger Build ───────────────────────────────────────────────────
+      - script@1:
+          title: Trigger Maestro Build on BrowserStack
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                browserstack_build_request=$(cat <<EOF
+                {
+                    "devices": ["$BROWSERSTACK_DEVICE"],
+                    "app": "$APP_URL",
+                    "testSuite": "$TEST_URL",
+                    "debug": "true",
+                    "project": "$BROWSERSTACK_PROJECT",
+                    "build": "$BROWSERSTACK_BUILD",
+                    "maestroVersion": "$MAESTRO_VERSION"
+                }
+                EOF
+                )
+
+                echo "$browserstack_build_request"
+
+                trigger_tests=$(curl --no-progress-meter \
+                  -u "$BROWSERSTACK_USERNAME:$BROWSERSTACK_ACCESS_KEY" \
+                  -X POST "https://api-cloud.browserstack.com/app-automate/maestro/v2/android/build" \
+                  -d "$browserstack_build_request" \
+                  -H "Content-Type: application/json")
+
+                build_id=$(echo "$trigger_tests" | jq -r '.build_id')
+                echo "build_id: $build_id"
+                envman add --key BUILD_ID --value "$build_id"
+
+      # ── 4. Poll Until Complete ─────────────────────────────────────────────
+      - script@1:
+          title: Poll Build Status (30s interval, 30min timeout)
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                end=$((SECONDS + TIMEOUT_SECS))
+                exit_code=1
+                status="not run"
+
+                while true; do
+                  if [ $SECONDS -gt $end ]; then
+                    echo " - Timeout for Test RUN!"
+                    break
+                  fi
+
+                  status=$(curl --no-progress-meter \
+                    -u "$BROWSERSTACK_USERNAME:$BROWSERSTACK_ACCESS_KEY" \
+                    -X GET "https://api-cloud.browserstack.com/app-automate/maestro/v2/builds/$BUILD_ID" \
+                    | jq -r '.status')
+
+                  if [ "$status" == "running" ]; then
+                    echo " - Still running, waiting . . ."
+                    sleep "$POLL_INTERVAL"
+                  elif [ "$status" == "passed" ]; then
+                    exit_code=0
+                    break
+                  else
+                    echo "Non-passing status: $status"
+                    break
+                  fi
+                done
+
+                test_result_url="https://app-automate.browserstack.com/dashboard/v2/builds/$BUILD_ID"
+                echo "status: $status"
+                echo "Check the test result from BrowserStack: $test_result_url"
+
+                envman add --key BUILD_STATUS --value "$status"
+                envman add --key BUILD_EXIT_CODE --value "$exit_code"
+
+      # ── 5. Wait for Screenshot ZIPs ───────────────────────────────────────
+      - script@1:
+          title: Wait 5 minutes for screenshot ZIPs to become available
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                echo "Waiting for screenshot zip files to become available..."
+                sleep 300
+
+      # ── 6. Download & Upload Screenshots to Percy ─────────────────────────
+      - script@1:
+          title: Download Screenshots and Upload to Percy
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                upload_percy_screenshots() {
+                  screenshot_dir="$1"
+                  npx percy upload --verbose --strip-extensions "$screenshot_dir"
+                }
+
+                extract_screenshots() {
+                  zip_file="$1"
+                  extract_dir="${zip_file%.zip}"
+                  if unzip -o -d "$extract_dir" "$zip_file"; then
+                    upload_percy_screenshots "$extract_dir"
+                  fi
+                }
+
+                download_screenshots() {
+                  screenshots_zip_url="$1"
+                  device_name="$2"
+                  test_case_name="$3"
+                  session_id="$4"
+
+                  if [ -n "$screenshots_zip_url" ] && [ "$screenshots_zip_url" != "null" ]; then
+                    s_device_name=$(echo "$device_name" | sed 's/[^a-zA-Z0-9._-]/_/g')
+                    s_test_case_name=$(echo "$test_case_name" | sed 's/[^a-zA-Z0-9._-]/_/g')
+                    s_session_id=$(echo "$session_id" | sed 's/[^a-zA-Z0-9._-]/_/g')
+                    zip_file="screens-${s_device_name}-${s_test_case_name}-${s_session_id}.zip"
+                    curl -u "$BROWSERSTACK_USERNAME:$BROWSERSTACK_ACCESS_KEY" \
+                      -o "$zip_file" --request GET --url "$screenshots_zip_url"
+                    extract_screenshots "$zip_file"
+                  fi
+                }
+
+                process_test_case() {
+                  test_case="$1"
+                  test_case_name=$(echo "$test_case" | jq -r '.name')
+                  echo "            Test Name: $test_case_name"
+                  screenshots_zip_url=$(echo "$test_case" | jq -r '.screenshots')
+                  echo "            screenshots_zip_url: $screenshots_zip_url"
+                  download_screenshots "$screenshots_zip_url" "$device_name" "$test_case_name" "$session_id"
+                }
+
+                process_test_class() {
+                  test_class_data="$1"
+                  test_class_name=$(echo "$test_class_data" | jq -r '.class')
+                  echo "        Test Class: $test_class_name"
+                  echo "$test_class_data" | jq -c -r '.testcases[]' | while read -r test_case; do
+                    process_test_case "$test_case"
+                  done
+                }
+
+                process_session() {
+                  session_id="$1"
+                  echo "    Session: $session_id"
+                  session_api_response=$(curl --no-progress-meter \
+                    -u "$BROWSERSTACK_USERNAME:$BROWSERSTACK_ACCESS_KEY" \
+                    -X GET "https://api.browserstack.com/app-automate/maestro/v2/builds/$BUILD_ID/sessions/$session_id")
+                  echo "$session_api_response" | jq -c -r '.testcases.data[]' | while read -r test_class_data; do
+                    process_test_class "$test_class_data"
+                  done
+                }
+
+                process_device() {
+                  device="$1"
+                  device_name=$(echo "$device" | jq -r '.device')
+                  echo "Processing Screenshots from Device: $device_name"
+                  echo "$device" | jq -c -r '.sessions[] | .id' | while read -r session_id; do
+                    process_session "$session_id"
+                  done
+                }
+
+                build_response=$(curl --no-progress-meter \
+                  -u "$BROWSERSTACK_USERNAME:$BROWSERSTACK_ACCESS_KEY" \
+                  -X GET "https://api-cloud.browserstack.com/app-automate/maestro/v2/builds/$BUILD_ID")
+
+                echo "$build_response" | jq -c -r '.devices[]' | while read -r device; do
+                  process_device "$device"
+                done
+
+      # ── 7. Exit with build result ──────────────────────────────────────────
+      - script@1:
+          title: Propagate Build Exit Code
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                echo "Final build status: $BUILD_STATUS"
+                exit "$BUILD_EXIT_CODE"
